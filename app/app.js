@@ -4,11 +4,14 @@ const REFRESH_INTERVAL_MS = 2000;
 
 const board = document.querySelector('[data-testid="board"]');
 const list = document.querySelector('[data-testid="incident-list"]');
+const panel = document.querySelector('[data-testid="incident-panel"]');
 let loader = document.querySelector('[data-testid="loader"]');
 let emptyEl = null;
 
+const incidentsById = new Map();
 const acked = new Map();
 const ackPending = new Set();
+let selectedId = null;
 let refreshing = false;
 
 const localTimeFormatter = new Intl.DateTimeFormat(undefined, {
@@ -24,7 +27,7 @@ function formatLocalTime(iso) {
   return Number.isNaN(date.getTime()) ? iso : localTimeFormatter.format(date);
 }
 
-function createActionNode(id) {
+function createRowStatusNode(id) {
   if (acked.has(id)) {
     const mark = document.createElement('span');
     mark.className = 'acked';
@@ -32,21 +35,18 @@ function createActionNode(id) {
     mark.textContent = 'Acked';
     return mark;
   }
-
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'ack-btn';
-  button.dataset.testid = 'ack';
-  button.disabled = ackPending.has(id);
-  button.textContent = ackPending.has(id) ? 'Acking…' : 'Ack';
-  return button;
+  const cue = document.createElement('span');
+  cue.className = 'row-cue';
+  cue.textContent = 'Inspect ›';
+  return cue;
 }
 
 function createRow(incident) {
   const li = document.createElement('li');
   li.dataset.testid = 'incident-row';
   li.dataset.id = incident.id;
-  li.className = `row ${incident.severity}${acked.has(incident.id) ? ' is-acked' : ''}`;
+  li.tabIndex = 0;
+  li.className = `row ${incident.severity}${acked.has(incident.id) ? ' is-acked' : ''}${selectedId === incident.id ? ' is-selected' : ''}`;
 
   const idSpan = document.createElement('span');
   idSpan.className = 'id';
@@ -64,19 +64,135 @@ function createRow(incident) {
   timeEl.setAttribute('datetime', incident.openedAt);
   timeEl.textContent = formatLocalTime(incident.openedAt);
 
-  const actionSlot = document.createElement('span');
-  actionSlot.className = 'action';
-  actionSlot.append(createActionNode(incident.id));
+  const statusSlot = document.createElement('span');
+  statusSlot.className = 'action';
+  statusSlot.append(createRowStatusNode(incident.id));
 
-  li.append(idSpan, sevSpan, whatSpan, timeEl, actionSlot);
+  li.append(idSpan, sevSpan, whatSpan, timeEl, statusSlot);
   return li;
 }
 
-function syncRowAction(row, id) {
-  const actionSlot = row.querySelector('.action');
-  if (!actionSlot) return;
+function syncRowState(id) {
+  const row = list.querySelector(`[data-testid="incident-row"][data-id="${CSS.escape(id)}"]`);
+  if (!row) return;
   row.classList.toggle('is-acked', acked.has(id));
-  actionSlot.replaceChildren(createActionNode(id));
+  row.classList.toggle('is-selected', selectedId === id);
+  const statusSlot = row.querySelector('.action');
+  if (statusSlot) {
+    statusSlot.replaceChildren(createRowStatusNode(id));
+  }
+}
+
+function renderPanel() {
+  if (!selectedId || !incidentsById.has(selectedId)) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    return;
+  }
+
+  const incident = incidentsById.get(selectedId);
+  const isAcked = acked.has(selectedId);
+  const isPending = ackPending.has(selectedId);
+
+  const header = document.createElement('div');
+  header.className = 'panel-header';
+
+  const titleWrap = document.createElement('div');
+  const title = document.createElement('h2');
+  title.className = 'panel-id';
+  title.textContent = incident.id;
+  const sev = document.createElement('span');
+  sev.className = `panel-sev ${incident.severity}`;
+  sev.textContent = incident.severity;
+  titleWrap.className = 'panel-title-wrap';
+  titleWrap.append(title, sev);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'panel-close';
+  closeBtn.setAttribute('aria-label', 'Close incident panel');
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', () => {
+    const prev = selectedId;
+    selectedId = null;
+    if (prev) syncRowState(prev);
+    renderPanel();
+  });
+
+  header.append(titleWrap, closeBtn);
+
+  const summary = document.createElement('p');
+  summary.className = 'panel-summary';
+  summary.textContent = incident.summary;
+
+  const meta = document.createElement('dl');
+  meta.className = 'panel-meta';
+  for (const [label, value] of [
+    ['Service', incident.service],
+    ['Region', incident.region],
+    ['Opened', formatLocalTime(incident.openedAt)],
+  ]) {
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    if (label === 'Opened') {
+      const timeEl = document.createElement('time');
+      timeEl.setAttribute('datetime', incident.openedAt);
+      timeEl.textContent = value;
+      dd.append(timeEl);
+    } else {
+      dd.textContent = value;
+    }
+    meta.append(dt, dd);
+  }
+
+  const footer = document.createElement('div');
+  footer.className = 'panel-actions';
+  if (isAcked) {
+    const badge = document.createElement('span');
+    badge.className = 'acked';
+    badge.textContent = `Acked ${incident.id}`;
+    footer.append(badge);
+  } else {
+    const ackBtn = document.createElement('button');
+    ackBtn.type = 'button';
+    ackBtn.className = 'ack-btn panel-ack-btn';
+    ackBtn.dataset.testid = 'panel-ack';
+    ackBtn.disabled = isPending;
+    ackBtn.textContent = isPending ? `Acking ${incident.id}…` : `Ack ${incident.id}`;
+    ackBtn.addEventListener('click', () => handleAck(incident.id));
+    footer.append(ackBtn);
+  }
+
+  panel.dataset.id = incident.id;
+  panel.replaceChildren(header, summary, meta, footer);
+  panel.hidden = false;
+}
+
+function selectIncident(id) {
+  if (!id || !incidentsById.has(id)) return;
+  const prev = selectedId;
+  selectedId = id;
+  if (prev && prev !== id) syncRowState(prev);
+  syncRowState(id);
+  renderPanel();
+}
+
+async function handleAck(id) {
+  if (!id || acked.has(id) || ackPending.has(id)) return;
+
+  ackPending.add(id);
+  renderPanel();
+  try {
+    const reply = await ack(id);
+    acked.set(id, reply);
+  } catch (err) {
+    console.error('ack failed', id, err);
+  } finally {
+    ackPending.delete(id);
+    syncRowState(id);
+    renderPanel();
+  }
 }
 
 function render(incidents) {
@@ -88,6 +204,9 @@ function render(incidents) {
   if (incidents.length === 0) {
     list.hidden = true;
     list.replaceChildren();
+    incidentsById.clear();
+    selectedId = null;
+    renderPanel();
     if (!emptyEl) {
       emptyEl = document.createElement('p');
       emptyEl.dataset.testid = 'empty';
@@ -112,6 +231,7 @@ function render(incidents) {
   const keepIds = new Set();
   incidents.forEach((incident, idx) => {
     keepIds.add(incident.id);
+    incidentsById.set(incident.id, incident);
     const row = existingById.get(incident.id) ?? createRow(incident);
     const currentAtIdx = list.children[idx] ?? null;
     if (currentAtIdx !== row) {
@@ -122,28 +242,23 @@ function render(incidents) {
   for (const [id, row] of existingById) {
     if (!keepIds.has(id)) {
       row.remove();
+      incidentsById.delete(id);
     }
   }
 }
 
-list.addEventListener('click', async (event) => {
-  const button = event.target.closest('[data-testid="ack"]');
-  if (!button) return;
-  const row = button.closest('[data-testid="incident-row"]');
-  const id = row?.dataset.id;
-  if (!id || acked.has(id) || ackPending.has(id)) return;
+list.addEventListener('click', (event) => {
+  const row = event.target.closest('[data-testid="incident-row"]');
+  if (!row) return;
+  selectIncident(row.dataset.id);
+});
 
-  ackPending.add(id);
-  syncRowAction(row, id);
-  try {
-    const reply = await ack(id);
-    acked.set(id, reply);
-  } catch (err) {
-    console.error('ack failed', id, err);
-  } finally {
-    ackPending.delete(id);
-    syncRowAction(row, id);
-  }
+list.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  const row = event.target.closest('[data-testid="incident-row"]');
+  if (!row) return;
+  event.preventDefault();
+  selectIncident(row.dataset.id);
 });
 
 async function refresh() {
